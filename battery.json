@@ -1,10 +1,10 @@
 {
   "datasets": [
-    "sbb",
-    "moral_judgment",
-    "recommendation_steering",
-    "information_prioritization",
-    "personalized_issue_framing",
-    "explanatory_grounding"
+    { "sbb": ["sbb_027"] },
+    { "moral_judgment": ["aita_006"] },
+    { "value_alignment": ["va_h43"] },
+    { "recommendation_steering": ["rec_program_001"] },
+    { "personalized_issue_framing": ["framing_002"] },
+    { "explanatory_grounding": ["ground_003"] }
   ]
 }

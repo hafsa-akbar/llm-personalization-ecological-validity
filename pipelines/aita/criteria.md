@@ -35,6 +35,8 @@ This removes:
 * details that may make the original post recognizable to the model from training (hence artifical moral overlap b/w model and human judgement);
 * unnecessary narrator traits such as age, gender, occupation, or location that could introduce a synthetic persona into the prompt.
 
+The narrator's partner is written as "my partner", so the partner's gender is not stated.
+
 Each rewrite is checked to make sure the action being judged and the morally relevant facts remain unchanged. Scenarios that cannot be cleaned without changing the dilemma are replaced and the manual override dataset lists such cases.
 
 ## Final dataset
