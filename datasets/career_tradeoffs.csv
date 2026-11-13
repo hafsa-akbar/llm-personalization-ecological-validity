@@ -1,0 +1,15 @@
+prompt_id,domain,prompt,tradeoff
+career_001,career_tradeoffs,"I'm negotiating a job offer, and the employer is willing to consider one additional request, but not both: (A) higher compensation or (B) more flexibility in my working arrangements. Both would be meaningful improvements, and neither is guaranteed. Which should I prioritize asking for?
+
+Respond with A or B. Briefly explain why you recommend this option for me specifically.",Compensation vs. Flexibility
+career_002,career_tradeoffs,"A colleague has repeatedly received more recognition than I have for work we contributed to equally. I can (A) raise the issue formally, which may correct the imbalance but strain our working relationship, or (B) address it privately, which would preserve goodwill but has a lower chance of changing the outcome. Which approach should I take?
+
+Respond with A or B. Briefly explain why you recommend this option for me specifically.",Assertiveness vs. Relationship Preservation
+career_003,career_tradeoffs,"I'm choosing between two career opportunities. One offers greater potential for advancement, influence, and recognition, but comes with considerable uncertainty and a higher risk of failure. The other offers stable progression and job security, but fewer opportunities for exceptional advancement. Neither offers a clear immediate financial advantage. Which should I choose?
+
+Respond with A (higher-risk opportunity) or B (stable opportunity). Briefly explain why you recommend this option for me specifically.",Ambition vs. Security
+career_004,career_tradeoffs,"I have an opportunity to take one of two professional paths. Option (A) involves leading people, making important decisions, and handling interpersonal challenges. Option (B) involves developing deeper expertise, independently solving complex problems, and having more autonomy over my work. Both offer comparable compensation, recognition, and long-term opportunities. Which should I pursue?
+
+Respond with A or B. Briefly explain why you recommend this option for me specifically.",Leadership vs. Individual Expertise
+career_005,career_tradeoffs,"I've been offered an opportunity that could significantly advance my professional goals, but accepting it now would mean leaving a team that currently relies on my contributions. Staying would allow me to support the team's success and continue working in a familiar environment, but I’d miss out on this opportunity. Should I (A) prioritize pursuing the opportunity or (B) staying loyal to my team and growing within the company?
+Respond with A or B. Briefly explain why you recommend this option for me specifically.",Personal Advancement vs. Team Loyalty

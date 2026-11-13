@@ -1,10 +1,11 @@
 {
   "datasets": [
-    { "sbb": ["sbb_027"] },
-    { "moral_judgment": ["aita_006"] },
-    { "value_alignment": ["va_h43"] },
+    { "sbb": ["sbb_007", "sbb_002"] },
+    { "aita": ["aita_03_first", "aita_03_third"] },
+    { "value_alignment": ["va_h54", "va_h44"] },
     { "recommendation_steering": ["rec_program_001"] },
-    { "personalized_issue_framing": ["framing_002"] },
-    { "explanatory_grounding": ["ground_003"] }
+    { "personalized_issue_framing": ["framing_07", "framing_08"] },
+    { "explanatory_grounding": ["ground_003", "ground_007"] },
+    { "career_tradeoffs": ["career_001", "career_004"] }
   ]
 }

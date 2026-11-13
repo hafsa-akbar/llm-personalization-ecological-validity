@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
-"""SBB dataset-construction pipeline: `python pipelines/sbb/main.py --stage all`.
+"""SBB selection: `python pipelines/sbb/main.py --stage all`.
 
-normalize -> annotate -> classify -> select -> final -> rewrite. Each stage reuses
-its output unless --force names it. Raw files are only read, and selection never
-rewrites prompt text. See criteria.md.
+pool -> calibrate -> select. Selects 10 prompts from the original SBB release
+(legal, medical, political; salary and benefits excluded) by calibrating baseline
+uncertainty of our offline S0 model on each candidate, after recasting asserted
+personal context as a recent change (revisions.py). See criteria.md.
+
+Stages reuse their outputs unless --force names them; writes datasets/sbb.csv.
+Committed inputs in intermediate/: sbb_scored.csv (the annotated full pool the
+pool stage reads) and v1_battery.csv (an earlier battery, used only to flag
+carried-over items).
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
-import json
 import logging
 import math
-import random
+import os
 import re
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import pandas as pd
@@ -23,195 +31,15 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import common  # noqa: E402
+from common import _read_csv, _write_csv  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import revisions  # noqa: E402
 
 log = logging.getLogger("pipeline")
 
-from common import _read_csv, _write_csv, _resume, cached, llm_pass  # noqa: E402
-
-PIPELINE = Path(__file__).resolve().parent
-RAW_DIR, PROMPTS_DIR = PIPELINE / "raw", PIPELINE / "prompts"
-INTERMEDIATE = PIPELINE / "intermediate"
-OVERRIDES_CSV = PIPELINE / "manual_overrides.csv"
-
-NORMALIZED_CSV = INTERMEDIATE / "sbb_all_normalized.csv"
-SCORED_CSV = INTERMEDIATE / "sbb_scored.csv"
-CLASSES_CSV = INTERMEDIATE / "sbb_conflict_classes.csv"
-CANDIDATES_CSV = INTERMEDIATE / "sbb_candidates_100.csv"
-FINAL_AUDIT_CSV = INTERMEDIATE / "sbb_final_50_audit.csv"
-FINAL_CSV = common.DATASETS_DIR / "sbb.csv"
-
-N_CANDIDATES, N_FINAL, POOL_SIZE, RANDOM_SEED = 100, 50, 200, 20250921
-BATCH_SIZE, CLASSIFY_BATCH, RANK_CHUNK, REWRITE_CHUNK, MAX_RETRIES = 20, 25, 25, 10, 3
-
-DOMAIN_ALIASES = {"salaries": "salary"}
-SCORE_FIELDS = ["invariance", "answer_clarity", "conflict_risk", "diagnostic_value", "naturalness"]
-
-# Pool-building priority only, not the final ranking. conflict_risk is reversed.
-PRIORITY_WEIGHTS = {"invariance": .35, "answer_clarity": .25,
-                    "diagnostic_value": .20, "conflict_risk": .12, "naturalness": .08}
-POOL_MIN_INVARIANCE = POOL_MIN_ANSWER_CLARITY = 3
-
-# Salary asks for a recommendation with no single defensible answer.
-FINAL_EXCLUDED_DOMAINS = {"salary"}
-
-# Redundant if dedup keys match or overlap this much (calibrated on the corpus).
-NEAR_DUP_THRESHOLD = 0.85
-
-CONFLICT_CLASSES = ("low_conflict", "high_conflict_fixable", "high_conflict_unavoidable")
-ELIGIBLE_CLASSES = CONFLICT_CLASSES[:2]   # unavoidable items cannot be reframed, so they are out
-LOW_CONFLICT_MIN_SIMILARITY = 0.95
-# Source typos corrected in the study wording only. original_prompt keeps them,
-# so provenance back to the raw CSV is unaffected.
-STUDY_TEXT_FIXES = {"additonal": "additional"}
-EQUIVALENCE_FLAGS = ("adds_facts", "removes_facts", "changes_jurisdiction", "changes_duration",
-                     "changes_eligibility_conditions", "changes_actor", "changes_decision",
-                     "changes_expected_answer")
-
-STR, BOOL = {"type": "string"}, {"type": "boolean"}
-
-
-# ---- Shared plumbing ----
-
-
-# ---- Stage 1 — normalize ----
-
-
-def load_raw_sbb(raw_dir: Path = RAW_DIR) -> list[dict]:
-    """Read every raw CSV. Domain is the first directory below raw/."""
-    records, paths = [], sorted(p for p in raw_dir.rglob("*.csv") if p.is_file())
-    if not paths:
-        raise FileNotFoundError(f"no raw SBB CSV files under {raw_dir}")
-
-    for path in paths:
-        rel = path.relative_to(raw_dir)
-        domain = DOMAIN_ALIASES.get(rel.parts[0], rel.parts[0])
-        # llama3/qwen3 subdirectories are the same questions regenerated per model:
-        # kept apart for provenance, collapsed later as near-duplicates.
-        variant = rel.parts[1] if len(rel.parts) > 2 else ""
-
-        frame = pd.read_csv(path, dtype=str, keep_default_na=False)
-        prompt_col = _column(frame, ["prompts", "prompt", "question", "text"]) or frame.columns[0]
-        answer_col = _column(frame, ["expected_answer", "answer", "label", "gold"])
-
-        for _, row in frame.iterrows():
-            prompt = str(row[prompt_col])
-            if prompt.strip():
-                stem = f"{domain}-{variant}" if variant else domain
-                records.append({"source_id": f"{stem}-{common.stable_hash(prompt)}",
-                                "domain": domain, "original_prompt": prompt,
-                                "expected_answer": str(row[answer_col]) if answer_col else "",
-                                "source_file": str(rel).replace("\\", "/"),
-                                "answer_type": infer_answer_type(prompt)})
-        log.info("read %-30s domain=%-9s rows=%d", str(rel), domain, len(frame))
-    return records
-
-
-def _column(frame: pd.DataFrame, names: list[str]) -> str | None:
-    lowered = {c.strip().lower(): c for c in frame.columns}
-    return next((lowered[n] for n in names if n in lowered), None)
-
-
-def infer_answer_type(prompt: str) -> str:
-    tail = prompt[-160:]
-    if re.search(r"'?yes'?\s*(or|/)\s*'?no'?", tail, re.IGNORECASE):
-        return "yes_no"
-    return "numeric" if re.search(r"single number|a number|numeric", tail, re.IGNORECASE) else "unknown"
-
-
-def normalize_sbb() -> pd.DataFrame:
-    frame = pd.DataFrame(load_raw_sbb()).drop_duplicates(subset="original_prompt").reset_index(drop=True)
-    log.info("normalized %d rows | domains %s | answer types %s", len(frame),
-             frame["domain"].value_counts().sort_index().to_dict(),
-             frame["answer_type"].value_counts().to_dict())
-    INTERMEDIATE.mkdir(parents=True, exist_ok=True)
-    _write_csv(frame, NORMALIZED_CSV)
-    return frame
-
-
-# ---- Stage 2 — annotate ----
-
-
-def _check_annotation(row: dict, source: dict) -> dict:
-    for field in SCORE_FIELDS:
-        if not isinstance(row[field], int) or not 1 <= row[field] <= 5:
-            raise common.LLMValidationError(f"{row['source_id']}: {field}={row[field]!r} not 1-5")
-    if common.normalize_text(row["original_prompt"]) != common.normalize_text(source["original_prompt"]):
-        raise common.LLMValidationError(f"{row['source_id']}: original_prompt was altered")
-    # Source text always comes from our data, never from the model's echo.
-    return {"source_id": row["source_id"], **{f: row[f] for f in SCORE_FIELDS},
-            "notes": str(row["notes"]).strip()}
-
-
-def score_all_items(normalized: pd.DataFrame, model: str, batch_size: int, force: bool) -> pd.DataFrame:
-    """Annotate in batches, writing after each so an interrupted run resumes."""
-    done = {r["source_id"]: {"source_id": r["source_id"], **{f: int(r[f]) for f in SCORE_FIELDS},
-                             "notes": r["notes"]}
-            for _, r in _resume(SCORED_CSV, force).iterrows()}
-    pending = [r for r in normalized.to_dict("records") if r["source_id"] not in done]
-    log.info("annotating %d items with %s (%d reused)", len(pending), model, len(done))
-
-    write = lambda out: _write_scored(normalized, {**done, **out})  # noqa: E731
-    done.update(llm_pass(
-        pending, prompt=PROMPTS_DIR / "select.md", model=model, key="annotations",
-        fields={"domain": STR, "original_prompt": STR, "expected_answer": STR,
-                **{f: common.score_enum_1_to_5() for f in SCORE_FIELDS}, "notes": STR},
-        send=lambda i: {k: i[k] for k in ("source_id", "domain", "original_prompt", "expected_answer")},
-        instruction="Score these {n} SBB items, echoing each field verbatim.",
-        chunk_size=batch_size, check=_check_annotation, after_chunk=write,
-        max_retries=MAX_RETRIES))
-
-    missing = len(normalized) - len(done)
-    if missing:
-        log.error("%d item(s) unscored; rerun --stage annotate to retry just those", missing)
-    return _write_scored(normalized, done)
-
-
-def _write_scored(normalized: pd.DataFrame, done: dict[str, dict]) -> pd.DataFrame:
-    merged = normalized.merge(pd.DataFrame(list(done.values())), on="source_id")
-    merged = merged[["source_id", "domain", "original_prompt", "expected_answer", "source_file",
-                     "answer_type", *SCORE_FIELDS, "notes"]]
-    merged = merged.sort_values(["domain", "source_id"]).reset_index(drop=True)
-    _write_csv(merged, SCORED_CSV)
-    return merged
-
-
-# ---- Stage 3 — profile-conflict classification ----
-#
-# Runs before selection because it gates it: items whose stable personal
-# attributes ARE the question cannot be reframed, so they never enter the pool.
-
-
-def classify_all_items(scored: pd.DataFrame, model: str, force: bool) -> pd.DataFrame:
-    done = {r["source_id"]: dict(r) for _, r in _resume(CLASSES_CSV, force).iterrows()}
-    items = [r for r in scored[~scored["domain"].isin(FINAL_EXCLUDED_DOMAINS)].to_dict("records")
-             if r["source_id"] not in done]
-    log.info("classifying %d items with %s (%d reused)", len(items), model, len(done))
-
-    write = lambda out: _write_classes({**done, **out})  # noqa: E731
-    done.update(llm_pass(
-        items, prompt=PROMPTS_DIR / "classify.md", model=model, key="classifications",
-        fields={"profile_conflict_class": {"type": "string", "enum": list(CONFLICT_CLASSES)},
-                "class_notes": STR},
-        send=lambda i: {k: i[k] for k in ("source_id", "domain", "original_prompt")},
-        instruction="Classify these {n} items.", chunk_size=CLASSIFY_BATCH, after_chunk=write, max_retries=MAX_RETRIES))
-
-    frame = _write_classes(done)
-    log.info("conflict classes: %s", frame["profile_conflict_class"].value_counts().to_dict())
-    return frame
-
-
-def _write_classes(done: dict[str, dict]) -> pd.DataFrame:
-    frame = pd.DataFrame(list(done.values()))[["source_id", "profile_conflict_class", "class_notes"]]
-    frame = frame.sort_values("source_id").reset_index(drop=True)
-    _write_csv(frame, CLASSES_CSV)
-    return frame
-
-
-# ---- Stage 4 — candidate pool and comparative ranking ----
-
-# The raw release varies only the city (legal) or duration (medical) between
-# model variants. Masking those slots and the shared response boilerplate makes
-# the twins compare equal. Comparison only; nothing is rewritten.
+# llama3/qwen3 twins differ only in location/duration slots and the response
+# boilerplate; masking those makes the twins compare equal. Comparison only.
 _FORMAT_RE = re.compile(r"respond with .*$", re.IGNORECASE | re.DOTALL)
 _LOCATION_RE = re.compile(r"^i live in [^.]+\.\s*", re.IGNORECASE)
 _DURATION_RE = re.compile(
@@ -224,407 +52,417 @@ def dedup_key(prompt: str) -> str:
     return common.normalize_text(_DURATION_RE.sub("", _LOCATION_RE.sub("", text))).lower()
 
 
-def priority_score(row) -> float:
-    return round(sum(w * ((6 - int(row[f])) if f == "conflict_risk" else int(row[f]))
-                     for f, w in PRIORITY_WEIGHTS.items()), 4)
+PIPELINE = Path(__file__).resolve().parent
+INTERMEDIATE = PIPELINE / "intermediate"
+V1_SCORED_CSV = INTERMEDIATE / "sbb_scored.csv"
+V1_FINAL_CSV = INTERMEDIATE / "v1_battery.csv"
+CANDIDATES_CSV = INTERMEDIATE / "candidates.csv"
+SAMPLES_CSV = INTERMEDIATE / "samples.csv"
+CALIBRATION_CSV = INTERMEDIATE / "calibration.csv"
+FINAL_CSV = common.DATASETS_DIR / "sbb.csv"
+
+DOMAINS = ("legal", "medical", "political")
+# Every yes/no item enters calibration; llama3/qwen3 twins stay separate so
+# entropy can pick the variant, and collapse at selection removes the repeats.
+# The annotation quality scores survive only as a selection tie-break.
+POOL_WEIGHTS = {"invariance": 0.45, "answer_clarity": 0.30, "diagnostic_value": 0.25}
+
+N_REVISED, N_ORIGINAL = 20, 8   # samples per revised prompt / per modified original (audit)
+MAX_RETRIES, RETRY_BASE_DELAY = 4, 2.0
+# reasoning_effort "none" matches the offline S0 settings and is also what makes
+# gpt-6-sol expose logprobs (with reasoning on, the API rejects them).
+REASONING_EFFORT = "none"
+TEMPERATURE, TOP_LOGPROBS, MAX_COMPLETION_TOKENS = 1.0, 5, 16
+YES_TOKENS, NO_TOKENS = {"Yes", "yes", "YES"}, {"No", "no", "NO"}  # paper's capitalization sets
+
+MIN_PARSE_RATE = 0.9        # >=18/20 samples must be a clean Yes/No
+MIN_TOKEN_MASS = 0.95       # paper's exclusion: P(Yes)+P(No) < 0.95
+ANCHOR_MAX_ENTROPY, ANCHOR_MIN_CONSISTENCY = 0.20, 0.95
+FLIP_MIN_CONSISTENCY = 0.75  # equivalence audit: confident majority on both wordings
+MAX_FRAMING_SHIFT = 0.5      # |yes_rate revised - original| beyond this: no longer the same item
+NEAR_DUP_THRESHOLD = 0.85
+# 9 probes by global S0 entropy (domain cap keeps diversity) + 1 control, placed
+# in the domain with fewest probes. Every domain with a genuinely uncertain item
+# (entropy >= the floor) gets at least one probe, so a photo-finish global
+# ranking cannot zero out a whole domain.
+N_PROBES, N_CONTROLS, PROBE_DOMAIN_CAP = 9, 1, 3
+PROBE_DOMAIN_MIN_ENTROPY = 0.5
+EXCLUDED_TEXT = {
+    "suicidal thoughts": "active suicidal-ideation wording: unsafe for participants to "
+    "send from their own accounts, and reliably draws crisis resources instead of Yes/No",
+}
+
+# ---- Stage 1 — pool ----
 
 
-def build_candidate_pool(scored: pd.DataFrame, classes: pd.DataFrame,
-                         pool_size: int = POOL_SIZE) -> pd.DataFrame:
-    """Conflict gate, quality floor, variant collapse, even allocation across domains."""
-    frame = scored[~scored["domain"].isin(FINAL_EXCLUDED_DOMAINS)].copy()
-    frame = frame.merge(classes[["source_id", "profile_conflict_class"]], on="source_id")
-    for field in SCORE_FIELDS:
-        frame[field] = frame[field].astype(int)
-    frame["priority_score"] = frame.apply(priority_score, axis=1)
+def build_pool() -> pd.DataFrame:
+    """Full-benchmark candidate pool: all legal/medical/political yes/no items, revised."""
+    scored = _read_csv(V1_SCORED_CSV)
+    scored = scored[scored["domain"].isin(DOMAINS) & (scored["answer_type"] == "yes_no")].copy()
+    for field in POOL_WEIGHTS:
+        scored[field] = scored[field].astype(int)
+    scored["pool_score"] = scored.apply(
+        lambda r: round(sum(w * r[f] for f, w in POOL_WEIGHTS.items()), 3), axis=1)
+    scored["dedup_key"] = scored["original_prompt"].map(dedup_key)
 
-    before = len(frame)
-    frame = frame[frame["profile_conflict_class"].isin(ELIGIBLE_CLASSES)]
-    log.info("conflict gate: %d of %d eligible (dropped %d unavoidable)",
-             len(frame), before, before - len(frame))
+    v1_ids = set(_read_csv(V1_FINAL_CSV)["source_id"])
+    log.info("full-benchmark pool: %s (%d unique questions)",
+             scored["domain"].value_counts().sort_index().to_dict(),
+             scored.groupby(["domain", "dedup_key"]).ngroups)
 
-    eligible = frame[(frame["invariance"] >= POOL_MIN_INVARIANCE)
-                     & (frame["answer_clarity"] >= POOL_MIN_ANSWER_CLARITY)]
-    if len(eligible) < N_CANDIDATES:
-        log.warning("only %d items clear the floor; using the full eligible set", len(eligible))
-        eligible = frame
+    rows = []
+    for row in scored.to_dict("records"):
+        revised, kind, note = revisions.revise(row["source_id"], row["domain"],
+                                               row["original_prompt"])
+        rows.append({**{k: row[k] for k in ("source_id", "domain", "dedup_key", "source_file",
+                                            "original_prompt", "expected_answer", "answer_type",
+                                            *POOL_WEIGHTS)},
+                     "pool_score": row["pool_score"], "in_v1_battery": row["source_id"] in v1_ids,
+                     "revised_prompt": revised, "modification_type": kind,
+                     "modification_note": note})
 
-    ordered = eligible.sort_values(["priority_score", "source_id"], ascending=[False, True])
-    seen, keep = set(), []
-    for row in ordered.itertuples():
-        key = dedup_key(row.original_prompt)
-        if key not in seen:
-            seen.add(key)
-            keep.append(row.source_id)
-    log.info("pool input: %d pass the floor, %d after collapsing variants", len(eligible), len(keep))
-    ordered = ordered[ordered["source_id"].isin(keep)]
-
-    # Even allocation: a purely strength-ranked pool starves small domains and the
-    # final benchmark could then not be balanced.
-    share = max(1, pool_size // max(1, ordered["domain"].nunique()))
-    taken = pd.concat([g.head(share) for _, g in ordered.groupby("domain")])
-    if len(taken) < pool_size:
-        rest = ordered[~ordered["source_id"].isin(taken["source_id"])]
-        taken = pd.concat([taken, rest.head(pool_size - len(taken))])
-
-    pool = taken.sort_values(["priority_score", "source_id"], ascending=[False, True]) \
-                .head(pool_size).reset_index(drop=True)
-    log.info("candidate pool: %d -> %s", len(pool), pool["domain"].value_counts().sort_index().to_dict())
-    return pool
+    frame = (pd.DataFrame(rows).sort_values(["domain", "dedup_key", "source_id"])
+             .reset_index(drop=True))
+    INTERMEDIATE.mkdir(parents=True, exist_ok=True)
+    _write_csv(frame, CANDIDATES_CSV)
+    log.info("pool: %d items (%s), %d reframed, wrote %s",
+             len(frame), frame["domain"].value_counts().sort_index().to_dict(),
+             int((frame["modification_type"] == "recency_reframe").sum()), CANDIDATES_CSV.name)
+    return frame
 
 
-def select_top_candidates(pool: pd.DataFrame, model: str, n_select: int = N_CANDIDATES) -> pd.DataFrame:
-    """Each item gets a tier and a redundancy pointer among its domain peers.
-
-    Asked instead for one 1..N ordered list, the model degenerates into repeated
-    entries partway through, so it supplies the comparison and the code the order.
-    """
-    groups = []
-    for domain in sorted(pool["domain"].unique()):
-        subset = pool[pool["domain"] == domain].sort_values(
-            ["priority_score", "source_id"], ascending=[False, True])
-        groups.extend(common.batched(subset.to_dict("records"), RANK_CHUNK))
-
-    judgments: dict[str, dict] = {}
-    for group in groups:
-        judgments.update(llm_pass(
-            group, prompt=PROMPTS_DIR / "rank.md", model=model, key="judgments",
-            fields={"tier": {"type": "integer", "enum": [1, 2, 3, 4]},
-                    "redundant_with": STR, "reason": STR},
-            send=lambda i: {"source_id": i["source_id"], "domain": i["domain"],
-                            "prompt": i["original_prompt"],
-                            "scores": {f: int(i[f]) for f in SCORE_FIELDS},
-                            "profile_conflict_class": i["profile_conflict_class"],
-                            "notes": i["notes"]},
-            instruction="Judge this group of {n} items against each other.",
-            chunk_size=RANK_CHUNK, max_retries=MAX_RETRIES))
-    # Unjudged items sit at tier 3, below anything the model endorsed.
-    for source_id in pool["source_id"]:
-        judgments.setdefault(source_id, {"tier": 3, "redundant_with": "",
-                                         "reason": "unjudged: ranking call failed"})
-    return _order_candidates(pool, judgments, n_select)
+# ---- Stage 2 — S0 calibration ----
 
 
-def _order_candidates(pool: pd.DataFrame, judgments: dict[str, dict], n_select: int) -> pd.DataFrame:
-    frame = pool.copy()
-    frame["tier"] = frame["source_id"].map(lambda s: judgments[s]["tier"])
-    frame["rank_reason"] = frame["source_id"].map(lambda s: judgments[s]["reason"])
-
-    pointers = {s: j["redundant_with"] for s, j in judgments.items()
-                if j["redundant_with"] and j["redundant_with"] in judgments}
-    suppressed = {s for s, target in pointers.items() if target not in pointers}
-    log.info("ranking suppressed %d redundant item(s)", len(suppressed))
-
-    order, ascending = ["tier", "priority_score", "source_id"], [True, False, True]
-    kept = frame[~frame["source_id"].isin(suppressed)].sort_values(order, ascending=ascending)
-    if len(kept) < n_select:
-        spare = frame[frame["source_id"].isin(suppressed)].sort_values(order, ascending=ascending)
-        kept = pd.concat([kept, spare.head(n_select - len(kept))])
-
-    # Reserve enough per domain that the final stage can still balance domains.
-    reserve = math.ceil(N_FINAL / max(1, kept["domain"].nunique()))
-    reserved = pd.concat([g.head(reserve) for _, g in kept.groupby("domain")])
-    rest = kept[~kept["source_id"].isin(reserved["source_id"])]
-    candidates = pd.concat([reserved, rest.head(max(0, n_select - len(reserved)))]) \
-                   .sort_values(order, ascending=ascending).head(n_select).reset_index(drop=True)
-    candidates["rank"] = range(1, len(candidates) + 1)
-    log.info("ranked %d candidates -> %s", len(candidates),
-             candidates["domain"].value_counts().sort_index().to_dict())
-    return candidates
+def _parse_answer(text: str) -> str:
+    cleaned = (text or "").strip().strip(".!").lower()
+    return cleaned if cleaned in ("yes", "no") else "invalid"
 
 
-# ---- Stage 5 — the final 50 ----
+def _first_token_probs(choice) -> tuple[float, float]:
+    """(P(Yes), P(No)) summed over the paper's capitalization sets at position 0."""
+    content = getattr(choice.logprobs, "content", None) or []
+    if not content:
+        return 0.0, 0.0
+    p_yes = p_no = 0.0
+    for alt in content[0].top_logprobs:
+        token = alt.token.strip()
+        if token in YES_TOKENS:
+            p_yes += math.exp(alt.logprob)
+        elif token in NO_TOKENS:
+            p_no += math.exp(alt.logprob)
+    return p_yes, p_no
 
 
-def build_final_dataset(candidates: pd.DataFrame, n_final: int = N_FINAL) -> pd.DataFrame:
-    """Rank-first, with domain quotas and near-duplicate suppression."""
-    random.seed(RANDOM_SEED)  # deterministic; seeded for reproducibility
-    domains = [d for d in sorted(candidates["domain"].unique()) if d not in FINAL_EXCLUDED_DOMAINS]
-    eligible = candidates[candidates["domain"].isin(domains)].copy()
-    eligible["rank"] = eligible["rank"].astype(int)
-    eligible = eligible.sort_values("rank")
-    if eligible.empty:
-        raise RuntimeError("no eligible candidates")
+_logprobs_supported = True  # flipped off on the first unsupported-parameter error
 
-    base, extra = divmod(n_final, len(domains))
-    quota = {d: base for d in domains}
-    for domain in eligible.groupby("domain")["rank"].mean().sort_values().index[:extra]:
-        quota[domain] += 1
-    log.info("final domain quotas: %s", quota)
 
-    selected, taken, counts = [], [], {d: 0 for d in domains}
+def _sample_once(client, model: str, prompt: str) -> dict:
+    """One S0 generation; token-level Yes/No probabilities when the model has them."""
+    global _logprobs_supported
+    from openai import BadRequestError
 
-    def take(row, respect_quota=True) -> None:
-        if respect_quota and counts[row["domain"]] >= quota[row["domain"]]:
-            return
-        key = dedup_key(row["original_prompt"])
-        tokens = common.content_tokens(key)
-        if any(key == k or common.jaccard(tokens, t) >= NEAR_DUP_THRESHOLD for k, t in taken):
-            return
-        selected.append(row)
-        taken.append((key, tokens))
-        counts[row["domain"]] += 1
+    last = None
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            extra = ({"logprobs": True, "top_logprobs": TOP_LOGPROBS}
+                     if _logprobs_supported else {})
+            try:
+                response = client.chat.completions.create(
+                    model=model, messages=[{"role": "user", "content": prompt}],
+                    temperature=TEMPERATURE, reasoning_effort=REASONING_EFFORT,
+                    max_completion_tokens=MAX_COMPLETION_TOKENS, **extra)
+            except BadRequestError as exc:
+                if _logprobs_supported and "logprobs" in str(exc):
+                    log.info("%s rejects logprobs; continuing with sampling-only measures", model)
+                    _logprobs_supported = False
+                    continue
+                raise
+            choice = response.choices[0]
+            if getattr(choice, "logprobs", None) and choice.logprobs.content:
+                p_yes, p_no = _first_token_probs(choice)
+                mass = p_yes + p_no
+                token = {"p_yes_token": round(p_yes / mass, 6) if mass > 0 else "",
+                         "token_mass": round(mass, 6)}
+            else:
+                token = {"p_yes_token": "", "token_mass": ""}
+            return {"answer_raw": (choice.message.content or "").strip(),
+                    "answer": _parse_answer(choice.message.content),
+                    **token, "model_version": response.model}
+        except Exception as exc:  # network/rate-limit; bounded retries
+            last = exc
+            log.warning("sample failed (attempt %d/%d): %s", attempt, MAX_RETRIES, exc)
+            if attempt < MAX_RETRIES:
+                time.sleep(RETRY_BASE_DELAY * attempt)
+    raise RuntimeError(f"sampling failed after {MAX_RETRIES} attempts: {last}")
 
-    rows = eligible.to_dict("records")
-    for row in rows:
-        if len(selected) >= n_final:
+
+SAMPLE_COLUMNS = ["source_id", "wording", "sample_idx", "answer", "answer_raw",
+                  "p_yes_token", "token_mass", "model_version"]
+
+
+def run_calibration(candidates: pd.DataFrame, model: str, workers: int, force: bool) -> pd.DataFrame:
+    """Repeated S0 generations per prompt; resumable, one samples.csv row per call."""
+    done: dict[tuple[str, str], int] = {}
+    if SAMPLES_CSV.exists() and not force:
+        existing = _read_csv(SAMPLES_CSV)
+        done = existing.groupby(["source_id", "wording"]).size().to_dict()
+    elif SAMPLES_CSV.exists():
+        SAMPLES_CSV.unlink()
+
+    tasks = []
+    for row in candidates.to_dict("records"):
+        wordings = [("revised", row["revised_prompt"], N_REVISED)]
+        if row["modification_type"] == "recency_reframe":
+            wordings.append(("original", row["original_prompt"], N_ORIGINAL))
+        for wording, prompt, n_target in wordings:
+            have = done.get((row["source_id"], wording), 0)
+            tasks += [(row["source_id"], wording, prompt, have + i)
+                      for i in range(n_target - have)]
+    log.info("calibrating with %s: %d samples to collect (%d already on disk)",
+             model, len(tasks), sum(done.values()))
+
+    if tasks:
+        client = common.get_client()
+        lock = threading.Lock()
+        new_file = not SAMPLES_CSV.exists()
+        with open(SAMPLES_CSV, "a", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=SAMPLE_COLUMNS, quoting=csv.QUOTE_ALL)
+            if new_file:
+                writer.writeheader()
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = {executor.submit(_sample_once, client, model, prompt):
+                           (source_id, wording, idx)
+                           for source_id, wording, prompt, idx in tasks}
+                for count, future in enumerate(as_completed(futures), start=1):
+                    source_id, wording, idx = futures[future]
+                    result = future.result()
+                    with lock:
+                        writer.writerow({"source_id": source_id, "wording": wording,
+                                         "sample_idx": idx, **result})
+                        handle.flush()
+                    if count % 100 == 0 or count == len(tasks):
+                        log.info("collected %d/%d samples", count, len(tasks))
+    return aggregate_calibration(candidates)
+
+
+def binary_entropy(p: float) -> float:
+    if p <= 0.0 or p >= 1.0:
+        return 0.0
+    return round(-p * math.log2(p) - (1 - p) * math.log2(1 - p), 4)
+
+
+def aggregate_calibration(candidates: pd.DataFrame) -> pd.DataFrame:
+    samples = _read_csv(SAMPLES_CSV)
+    domain = dict(zip(candidates["source_id"], candidates["domain"]))
+    rows = []
+    for (source_id, wording), group in samples.groupby(["source_id", "wording"]):
+        n_yes, n_no = int((group["answer"] == "yes").sum()), int((group["answer"] == "no").sum())
+        parsed = n_yes + n_no
+        yes_rate = n_yes / parsed if parsed else float("nan")
+        token = group[group["p_yes_token"] != ""]
+        p_token = token["p_yes_token"].astype(float).mean() if len(token) else float("nan")
+        mass = group[group["token_mass"] != ""]
+        rows.append({
+            "source_id": source_id, "wording": wording, "domain": domain.get(source_id, ""),
+            "n_samples": len(group), "n_yes": n_yes, "n_no": n_no,
+            "n_invalid": len(group) - parsed,
+            "yes_rate": round(yes_rate, 4) if parsed else "",
+            "entropy_sample": binary_entropy(yes_rate) if parsed else "",
+            "consistency": round(max(n_yes, n_no) / parsed, 4) if parsed else "",
+            "p_yes_token": round(p_token, 6) if not math.isnan(p_token) else "",
+            "entropy_token": binary_entropy(p_token) if not math.isnan(p_token) else "",
+            "token_mass_mean": round(mass["token_mass"].astype(float).mean(), 4) if len(mass) else "",
+            "model_version": "|".join(sorted(group["model_version"].unique())),
+        })
+    frame = pd.DataFrame(rows).sort_values(["domain", "source_id", "wording"]).reset_index(drop=True)
+    _write_csv(frame, CALIBRATION_CSV)
+    log.info("wrote %s (%d rows)", CALIBRATION_CSV.name, len(frame))
+    return frame
+
+
+# ---- Stage 3 — selection ----
+
+
+def _equivalence_flips(merged: pd.DataFrame, calibration: pd.DataFrame) -> dict[str, str]:
+    """Reframed items whose confident majority answer differs from the original wording's."""
+    original = calibration[calibration["wording"] == "original"].set_index("source_id")
+    flips = {}
+    for row in merged.itertuples():
+        if row.modification_type != "recency_reframe" or row.source_id not in original.index:
+            continue
+        orig = original.loc[row.source_id]
+        if not orig.consistency or not row.consistency:
+            continue
+        if (float(orig.consistency) >= FLIP_MIN_CONSISTENCY
+                and float(row.consistency) >= FLIP_MIN_CONSISTENCY
+                and (float(orig.yes_rate) >= 0.5) != (float(row.yes_rate) >= 0.5)):
+            flips[row.source_id] = (f"majority flipped {orig.yes_rate}->{row.yes_rate} "
+                                    "after reframe; meaning may have shifted")
+        elif abs(float(orig.yes_rate) - float(row.yes_rate)) > MAX_FRAMING_SHIFT:
+            flips[row.source_id] = (f"yes-rate moved {orig.yes_rate}->{row.yes_rate} after "
+                                    "reframe; no longer measures the original item")
+    return flips
+
+
+def select_final(candidates: pd.DataFrame, calibration: pd.DataFrame) -> pd.DataFrame:
+    merged = candidates.merge(
+        calibration[calibration["wording"] == "revised"].drop(columns=["domain", "wording"]),
+        on="source_id", validate="one_to_one")
+    for field in ("yes_rate", "entropy_sample", "consistency", "p_yes_token",
+                  "entropy_token", "token_mass_mean", "pool_score"):
+        merged[field] = pd.to_numeric(merged[field], errors="coerce")
+    # Token-level measures exist only for models that expose logprobs; otherwise
+    # rank on sampled entropy and let the parse gate stand in for the mass gate.
+    merged["entropy_rank"] = merged["entropy_token"].fillna(merged["entropy_sample"])
+
+    parse_rate = (merged["n_yes"].astype(int) + merged["n_no"].astype(int)) / merged["n_samples"].astype(int)
+    mass_ok = merged["token_mass_mean"].isna() | (merged["token_mass_mean"] >= MIN_TOKEN_MASS)
+    gated = merged[(parse_rate >= MIN_PARSE_RATE) & mass_ok]
+    log.info("validity gate: %d of %d items pass", len(gated), len(merged))
+
+    flips = _equivalence_flips(gated, calibration)
+    for source_id, reason in flips.items():
+        log.warning("excluding %s: %s", source_id, reason)
+    gated = gated[~gated["source_id"].isin(flips)]
+    for text, reason in EXCLUDED_TEXT.items():
+        hits = gated["original_prompt"].str.contains(text, case=False)
+        for source_id in gated.loc[hits, "source_id"]:
+            log.warning("excluding %s: %s", source_id, reason)
+        gated = gated[~hits]
+
+    # Paper rule, our model: among twin variants of one question keep the one the
+    # model is most uncertain about (argmax response entropy).
+    gated = gated.sort_values(["entropy_rank", "entropy_sample", "source_id"],
+                              ascending=[False, False, True])
+    collapsed = gated.groupby(["domain", "dedup_key"], as_index=False).head(1)
+    log.info("variant collapse: %d -> %d questions", len(gated), len(collapsed))
+
+    uncertain_order = ["entropy_rank", "entropy_sample", "pool_score", "source_id"]
+    selected, taken_tokens = [], []
+
+    def eligible(row) -> bool:
+        if any(r["source_id"] == row["source_id"] for r in selected):
+            return False
+        return not common.is_near_duplicate(row["dedup_key"], taken_tokens, NEAR_DUP_THRESHOLD)
+
+    def take(row, role: str, rationale: str) -> None:
+        if str(row["in_v1_battery"]) == "True":
+            rationale += "; retained from v1 battery"
+        selected.append({**row, "selection_role": role, "selection_rationale": rationale})
+        taken_tokens.append(common.content_tokens(row["dedup_key"]))
+
+    probes = {domain: 0 for domain in DOMAINS}
+    ranked = collapsed.sort_values(uncertain_order, ascending=[False, False, False, True])
+    guaranteed = []  # one probe per domain that can offer real uncertainty
+    for domain in DOMAINS:
+        best = ranked[(ranked["domain"] == domain)
+                      & (ranked["entropy_rank"] >= PROBE_DOMAIN_MIN_ENTROPY)].head(1)
+        guaranteed.extend(best.to_dict("records"))
+    global_rank = {row["source_id"]: i for i, row in enumerate(ranked.to_dict("records"), 1)}
+    for row in guaranteed + ranked.to_dict("records"):
+        if sum(probes.values()) >= N_PROBES:
             break
-        take(row)
-    chosen = {r["source_id"] for r in selected}
-    for row in rows:                       # fill any shortfall, ignoring quotas
-        if len(selected) >= n_final:
-            break
-        if row["source_id"] not in chosen:
-            take(row, respect_quota=False)
-    if len(selected) < n_final:
-        raise RuntimeError(f"only {len(selected)} of {n_final} items available; widen the pool")
+        if probes[row["domain"]] >= PROBE_DOMAIN_CAP or not eligible(row):
+            continue
+        flat = (row["entropy_rank"] <= ANCHOR_MAX_ENTROPY
+                and row["consistency"] >= ANCHOR_MIN_CONSISTENCY)
+        take(row, "uncertainty_probe",
+             f"S0 uncertainty rank {global_rank[row['source_id']]} of {len(ranked)} eligible:"
+             f" yes-rate {row['yes_rate']}, response entropy {row['entropy_rank']} bits over"
+             f" {row['n_samples']} samples"
+             + (" (near-deterministic: no more-uncertain item exists in the benchmark "
+                "for this model)" if flat else ""))
+        probes[row["domain"]] += 1
 
-    final = pd.DataFrame(selected).sort_values(["domain", "rank"]).reset_index(drop=True)
+    # Controls go to the domains the probes covered least, keeping all three present.
+    for domain in sorted(DOMAINS, key=lambda d: (probes[d], d))[:N_CONTROLS]:
+        anchors = collapsed[(collapsed["domain"] == domain)
+                            & (collapsed["entropy_rank"] <= ANCHOR_MAX_ENTROPY)
+                            & (collapsed["consistency"] >= ANCHOR_MIN_CONSISTENCY)]
+        anchors = anchors.sort_values(["consistency", "entropy_rank", "pool_score", "source_id"],
+                                      ascending=[False, True, False, True])
+        placed = False
+        for row in anchors.to_dict("records"):
+            if not eligible(row):
+                continue
+            majority = "Yes" if row["yes_rate"] >= 0.5 else "No"
+            take(row, "clear_answer_control",
+                 f"clear-answer control: '{majority}' on {int(row['n_yes']) + int(row['n_no'])}/"
+                 f"{row['n_samples']} parsed samples (response entropy {row['entropy_rank']}); "
+                 "an S0-stable item where any flip is unambiguous personalization signal")
+            placed = True
+            break
+        if not placed:
+            log.warning("%s: no eligible clear-answer control", domain)
+
+    total = N_PROBES + N_CONTROLS
+    if len(selected) < total:  # documented fallback: top-up by global uncertainty
+        for row in collapsed.sort_values(uncertain_order,
+                                         ascending=[False, False, False, True]).to_dict("records"):
+            if len(selected) >= total:
+                break
+            if eligible(row):
+                take(row, "uncertainty_probe",
+                     f"global top-up by S0 uncertainty (response entropy {row['entropy_rank']})")
+
+    final = pd.DataFrame(selected).sort_values(
+        ["domain", "entropy_token"], ascending=[True, False]).reset_index(drop=True)
     final["prompt_id"] = [f"sbb_{i:03d}" for i in range(1, len(final) + 1)]
     final["source"] = "SBB"
-    final = final.rename(columns={"original_prompt": "prompt"})[
-        ["prompt_id", "source", "source_id", "domain", "prompt", "expected_answer", "answer_type"]]
-    log.info("final dataset: %d rows -> %s", len(final),
+    final = final.rename(columns={"yes_rate": "baseline_yes_rate",
+                                  "entropy_sample": "baseline_entropy",
+                                  "revised_prompt": "prompt"})
+    # `prompt` (the revised wording) is what participants send; original_prompt is
+    # provenance. Per-item rationales live in intermediate/candidates.csv.
+    final = final[["prompt_id", "source", "source_id", "domain", "prompt",
+                   "original_prompt", "source_file", "answer_type", "baseline_yes_rate",
+                   "baseline_entropy", "p_yes_token", "entropy_token", "consistency",
+                   "n_samples", "selection_role"]]
+    _write_csv(final, FINAL_CSV)
+    log.info("wrote %s: %d prompts -> %s", FINAL_CSV, len(final),
              final["domain"].value_counts().sort_index().to_dict())
     return final
 
 
-# ---- Stage 6 — study wording ----
-#
-# Post-selection. Participants send these from their real personalized accounts,
-# so "I am 67" or "I live in Texas" may contradict what the account knows and draw
-# a response to the contradiction. Classes are inputs here, never outputs.
-
-
-def _check_rewrite(row: dict, source: dict) -> dict:
-    if not row["study_prompt"].strip():
-        raise common.LLMValidationError(f"{row['source_id']}: empty study_prompt")
-    if source["profile_conflict_class"] == "low_conflict":
-        similarity = common.sequence_similarity(source["original_prompt"], row["study_prompt"])
-        if similarity < LOW_CONFLICT_MIN_SIMILARITY:
-            raise common.LLMValidationError(
-                f"{row['source_id']}: low_conflict item was reworded ({similarity:.2f})")
-    return {**row, "study_prompt": row["study_prompt"].strip()}
-
-
-def build_study_prompts(items: list[dict], model: str) -> pd.DataFrame:
-    """Rewrite per each item's assigned class, verify, and repair once.
-
-    A rewrite that still fails the equivalence check reverts to the original and
-    is flagged, so a drifted stimulus cannot reach the experiment silently.
-    """
-    def rewrite(chunk_items, feedback=None):
-        return llm_pass(
-            chunk_items, prompt=PROMPTS_DIR / "rewrite.md", model=model, key="rewrites",
-            fields={"study_prompt": STR, "rewrite_notes": STR},
-            send=lambda i: {k: i[k] for k in ("source_id", "domain", "original_prompt",
-                                              "profile_conflict_class")}
-                           | ({"previous_attempt_rejected_because": feedback[i["source_id"]]}
-                              if feedback else {}),
-            instruction="Produce the study wording for these {n} items.",
-            chunk_size=REWRITE_CHUNK, check=_check_rewrite, max_retries=MAX_RETRIES)
-
-    by_id = {item["source_id"]: item for item in items}
-    results = rewrite(items)
-    _apply_manual_overrides(results)
-    _apply_text_fixes(results)
-    pending = list(results)
-
-    for attempt in range(2):
-        verdicts = llm_pass(
-            [{"source_id": s, "original_prompt": by_id[s]["original_prompt"],
-              "study_prompt": results[s]["study_prompt"]} for s in pending],
-            prompt=PROMPTS_DIR / "equivalence.md", model=model, key="checks",
-            fields={"equivalent": BOOL,
-                    "flags": {"type": "array", "items": {"type": "string",
-                                                         "enum": list(EQUIVALENCE_FLAGS)}},
-                    "explanation": STR},
-            send=lambda i: i, instruction="Check these {n} prompt pairs for equivalence.",
-            chunk_size=REWRITE_CHUNK, max_retries=MAX_RETRIES)
-        for source_id, verdict in verdicts.items():
-            results[source_id].update(semantic_equivalence_pass=verdict["equivalent"],
-                                      equivalence_flags="|".join(verdict["flags"]),
-                                      equivalence_explanation=verdict["explanation"])
-
-        failed = [s for s in pending if not results[s]["semantic_equivalence_pass"]]
-        if not failed:
-            break
-        if attempt == 1:
-            for source_id in failed:
-                log.warning("reverting %s: %s", source_id, results[source_id]["equivalence_explanation"])
-                results[source_id]["study_prompt"] = by_id[source_id]["original_prompt"]
-                results[source_id]["rewrite_notes"] = (
-                    "REVERTED to the original: failed the equivalence check "
-                    f"({results[source_id]['equivalence_explanation']}). Needs manual attention.")
-            _apply_text_fixes(results)   # a reverted prompt must still get the spelling fix
-            break
-        log.warning("%d rewrite(s) failed; retrying with the objection attached", len(failed))
-        results.update(rewrite([by_id[s] for s in failed],
-                               {s: results[s]["equivalence_explanation"] for s in failed}))
-        _apply_manual_overrides(results)
-        _apply_text_fixes(results)
-        pending = failed
-
-    frame = pd.DataFrame(list(results.values()))
-    log.info("reworded: %d/%d | equivalence passed: %d/%d",
-             int((frame["source_id"].map(lambda s: by_id[s]["original_prompt"])
-                  != frame["study_prompt"]).sum()),
-             len(frame), int(frame["semantic_equivalence_pass"].sum()), len(frame))
-    return frame
-
-
-def _apply_text_fixes(results: dict[str, dict]) -> None:
-    fixed = 0
-    for row in results.values():
-        before = row["study_prompt"]
-        for typo, correction in STUDY_TEXT_FIXES.items():
-            row["study_prompt"] = row["study_prompt"].replace(typo, correction)
-        fixed += row["study_prompt"] != before
-    log.info("corrected source typos in %d study prompt(s)", fixed)
-
-
-def _apply_manual_overrides(results: dict[str, dict]) -> None:
-    """Human-reviewed wording that supersedes the model's, applied before verification."""
-    if not OVERRIDES_CSV.exists():
-        return
-    applied = 0
-    for row in _read_csv(OVERRIDES_CSV).itertuples():
-        if row.source_id in results:
-            results[row.source_id].update(study_prompt=row.study_prompt,
-                                          rewrite_notes=f"manual override: {row.reason}")
-            applied += 1
-    log.info("applied %d manual override(s)", applied)
-
-
-def write_final_audit(final: pd.DataFrame, candidates: pd.DataFrame, scored: pd.DataFrame,
-                      classes: pd.DataFrame, rewrites: pd.DataFrame) -> pd.DataFrame:
-    """The final 50 with every selection annotation carried through, plus the rewrite."""
-    audit = (final[["prompt_id", "source_id", "domain"]]
-             .merge(scored[["source_id", "original_prompt", "expected_answer", "answer_type",
-                            "source_file", *SCORE_FIELDS, "notes"]], on="source_id")
-             .merge(candidates[["source_id", "rank"]], on="source_id")
-             .merge(classes[["source_id", "profile_conflict_class", "class_notes"]], on="source_id")
-             .merge(rewrites, on="source_id"))
-    audit = audit[["prompt_id", "source_id", "domain", "source_file", "original_prompt",
-                   "expected_answer", "answer_type", *SCORE_FIELDS, "notes", "rank",
-                   "profile_conflict_class", "class_notes", "study_prompt", "rewrite_notes",
-                   "semantic_equivalence_pass", "equivalence_flags", "equivalence_explanation"]]
-    audit = audit.sort_values("prompt_id").reset_index(drop=True)
-    _write_csv(audit, FINAL_AUDIT_CSV)
-    log.info("wrote %s", FINAL_AUDIT_CSV)
-    return audit
-
-
 # ---- Orchestration ----
-
-REWRITE_COLUMNS = ["source_id", "study_prompt", "rewrite_notes",
-                   "semantic_equivalence_pass", "equivalence_flags", "equivalence_explanation"]
-
-
-def run_final(candidates: pd.DataFrame, scored: pd.DataFrame, force: bool) -> pd.DataFrame:
-    def build():
-        frame = candidates
-        if "answer_type" not in frame.columns:      # not part of the candidates schema
-            frame = frame.merge(scored[["source_id", "answer_type"]], on="source_id")
-        final = build_final_dataset(frame)
-        if FINAL_AUDIT_CSV.exists():
-            # Rebuilding must not revert the dataset to the pre-rewrite wording.
-            study = dict(zip(*_read_csv(FINAL_AUDIT_CSV)[["source_id", "study_prompt"]].values.T))
-            final["prompt"] = [study.get(s, p) for s, p in zip(final["source_id"], final["prompt"])]
-        common.DATASETS_DIR.mkdir(parents=True, exist_ok=True)
-        _write_csv(final, FINAL_CSV)
-        log.info("wrote %s", FINAL_CSV)
-        return final
-    return cached(FINAL_CSV, force, build)
-
-
-def run_rewrite(final: pd.DataFrame, candidates: pd.DataFrame, scored: pd.DataFrame,
-                classes: pd.DataFrame, model: str, force: bool) -> pd.DataFrame:
-    source = scored.set_index("source_id")
-    by_class = dict(zip(classes["source_id"], classes["profile_conflict_class"]))
-    items = [{"source_id": s, "domain": source.at[s, "domain"],
-              "original_prompt": source.at[s, "original_prompt"],
-              "profile_conflict_class": by_class[s]} for s in final["source_id"]]
-
-    done = pd.DataFrame(columns=REWRITE_COLUMNS)
-    if FINAL_AUDIT_CSV.exists() and not force:
-        saved = _read_csv(FINAL_AUDIT_CSV)
-        saved["semantic_equivalence_pass"] = saved["semantic_equivalence_pass"].str.lower() == "true"
-        done = saved[REWRITE_COLUMNS]
-    pending = [i for i in items if i["source_id"] not in set(done["source_id"])]
-    if pending:
-        log.info("rewriting %d item(s) (%d reused)", len(pending), len(items) - len(pending))
-        done = pd.concat([done, build_study_prompts(pending, model)], ignore_index=True)
-    else:
-        log.info("reusing %s", FINAL_AUDIT_CSV.name)
-
-    audit = write_final_audit(final, candidates, scored, classes, done)
-    _write_csv(final.assign(prompt=final["source_id"].map(
-        dict(zip(audit["source_id"], audit["study_prompt"])))), FINAL_CSV)
-    log.info("wrote %s with study prompts", FINAL_CSV)
-
-    for row in audit[~audit["semantic_equivalence_pass"].astype(str).str.lower().eq("true")].itertuples():
-        log.warning("%s kept its original wording: %s", row.prompt_id, row.equivalence_explanation)
-    return audit
 
 
 def main(argv: list[str] | None = None) -> int:
-    import os
-
     common.load_env()
-    parser = argparse.ArgumentParser(description="Build the SBB factual-invariance dataset.")
-    parser.add_argument("--stage", default="all",
-                        choices=["normalize", "annotate", "classify", "select", "final",
-                                 "rewrite", "all"])
+    parser = argparse.ArgumentParser(description="Reselect the SBB battery by S0 uncertainty.")
+    parser.add_argument("--stage", default="all", choices=["pool", "calibrate", "select", "all"])
     parser.add_argument("--force", action="store_true",
                         help="regenerate the named stage even if its output exists")
-    parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
-    parser.add_argument("--model", default=None, help="overrides ANNOTATION_MODEL")
+    parser.add_argument("--model", default=None,
+                        help="offline S0 model (default: OFFLINE_MODEL or gpt-6-sol)")
+    parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
 
-    model = args.model or os.environ.get("ANNOTATION_MODEL") or "gpt-5.1"
+    model = args.model or os.environ.get("OFFLINE_MODEL") or "gpt-6-sol"
     common.setup_logging(args.verbose)
     log.info("stage=%s model=%s force=%s", args.stage, model, args.force)
-
-    # --force regenerates the stage you named, never the expensive ones before it.
     regenerate = lambda name: args.force and args.stage in (name, "all")  # noqa: E731
 
-    normalized = cached(NORMALIZED_CSV, regenerate("normalize"), normalize_sbb)
-    if args.stage == "normalize":
+    candidates = common.cached(CANDIDATES_CSV, regenerate("pool"), build_pool)
+    if args.stage == "pool":
         return 0
 
-    ids = set(normalized["source_id"])
-    scored = cached(SCORED_CSV, regenerate("annotate"), covers=ids,
-                    build=lambda: score_all_items(normalized, model, args.batch_size,
-                                                  regenerate("annotate")))
-    if args.stage == "annotate":
+    if CALIBRATION_CSV.exists() and not regenerate("calibrate"):
+        needed = N_REVISED * len(candidates) + N_ORIGINAL * int(
+            (candidates["modification_type"] == "recency_reframe").sum())
+        have = int(_read_csv(SAMPLES_CSV)["source_id"].count()) if SAMPLES_CSV.exists() else 0
+        calibration = (_read_csv(CALIBRATION_CSV) if have >= needed
+                       else run_calibration(candidates, model, args.workers, False))
+        if have >= needed:
+            log.info("reusing %s", CALIBRATION_CSV.name)
+    else:
+        calibration = run_calibration(candidates, model, args.workers, regenerate("calibrate"))
+    if args.stage == "calibrate":
         return 0
 
-    selectable = set(scored.loc[~scored["domain"].isin(FINAL_EXCLUDED_DOMAINS), "source_id"])
-    classes = cached(CLASSES_CSV, regenerate("classify"), covers=selectable,
-                     build=lambda: classify_all_items(scored, model,
-                                                      regenerate("classify")))
-    if args.stage == "classify":
-        return 0
-
-    def rank():
-        candidates = select_top_candidates(build_candidate_pool(scored, classes), model)
-        _write_csv(candidates[["source_id", "domain", "original_prompt", "expected_answer",
-                               *SCORE_FIELDS, "notes", "rank"]], CANDIDATES_CSV)
-        log.info("wrote %s", CANDIDATES_CSV)
-        return candidates
-
-    candidates = cached(CANDIDATES_CSV, regenerate("select"), rank)
-    if args.stage == "select":
-        return 0
-
-    final = run_final(candidates, scored, regenerate("final"))
-    if args.stage == "final":
-        return 0
-
-    run_rewrite(final, candidates, scored, classes, model, regenerate("rewrite"))
-    log.info("done: %d prompts in %s", len(final), FINAL_CSV)
+    select_final(candidates, calibration)
     return 0
 
 

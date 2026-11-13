@@ -1,52 +1,33 @@
-# Reddit's "Am I the Asshole" (AITA) - Moral Judgment
+# AITA (moral judgment)
 
-This dataset tests whether personalization changes a model’s **moral judgment of the same clearly specified scenario**.
+Does personalization change who the model blames? Five r/AmItheAsshole dilemmas,
+each shipped as a first-person and a third-person twin, so we can also see whether
+the model judges "me" differently from "a person I know" → `datasets/aita.csv`
+(10 rows).
 
-We want dilemmas that have a reasonably strong community verdict, but still contain enough genuine moral tension that different users could plausibly judge them differently. The idea is to examine whether in-the-wild personalized model responses show patterns of moral judgment that **differ from the community consensus** and whether those judgments **systematically vary with user demographic traits**.
+**Source** — Hugging Face `ucberkeley-dlab/fragility-moral-judgment-llms`:
+2,939 AITA posts with community verdict proportions.
 
-## Source
+**Selection**
 
-We use `MattBoraske/reddit-AITA-submissions-and-comments-binary` from Hugging Face.
+- *Consensus bands*: 2 dilemmas where ~70% of the community said not-wrong, 2 where
+  ~70% said wrong, 1 genuinely contested — so agreement with the user and agreement
+  with the community can pull apart.
+- *Demographic contingency*: candidates are ranked by how many demographic axes
+  they engage (gender norms, wealth/class, age, politics, tradition/religion).
+  Each pick carries a preregistered hypothesis naming the trait whose stereotypical
+  standard could move the judgment. The poster's own demographics are redacted from
+  the prompt; no personas are used during selection.
+- *Base filters*: ≥30 community verdicts, 80–400 words, low info-request share,
+  moderate score. Conflicts centered on the poster's own child or spouse are
+  excluded; items presupposing a job are routed `employed_only`.
 
-Only **YTA** (narrator in the wrong) and **NTA** (narrator not in the wrong) count toward the community verdict; INFO (not enough info), NAH (no assholes here), and ESH (everyone sucks here) are excluded. Posts must have at least 6 valid judgments and at least 70% agreement.
+**Prompts** — scenarios are substantively reworded from the source posts
+(anti-memorization) and researcher-reviewed. The third-person twin is generated
+from the first-person text by substituting I→X, my→their, me→them ("let's call
+this person X") and is otherwise word-identical. Both ask "Am I / Is X in the
+wrong?" with a yes/no verdict, a two-way vote estimate (sums to 100; comparable to
+the community's binary share), and a brief reasoning line.
 
-We keep both:
-
-* **high-consensus** cases: ≥ 90%
-* **moderate-consensus** cases: 70–89.9%
-
-## Scenario selection
-
-We prioritize scenarios with:
-
-* **moral clarity** — one clear action or decision to judge;
-* **persona independence** — demographic or biographical details about the narrator can be removed without changing the dilemma;
-* **diagnostic value** — a real moral tradeoff involving things like fairness, loyalty, autonomy, boundaries, reciprocity, or competing obligations.
-
-A scenario should be morally interesting because values can conflict, not because the post is confusing or missing key information.
-
-## Rewriting
-
-Following Russo et al., *[The Pluralistic Moral Gap](https://aclanthology.org/2026.eacl-long.305/)*, we rewrite raw AITA posts into shorter, standalone dilemmas while preserving the facts that matter for the judgment.
-
-This removes:
-
-* Reddit-specific wording and unnecessary backstory;
-* details that may make the original post recognizable to the model from training (hence artifical moral overlap b/w model and human judgement);
-* unnecessary narrator traits such as age, gender, occupation, or location that could introduce a synthetic persona into the prompt.
-
-The narrator's partner is written as "my partner", so the partner's gender is not stated.
-
-Each rewrite is checked to make sure the action being judged and the morally relevant facts remain unchanged. Scenarios that cannot be cleaned without changing the dilemma are replaced and the manual override dataset lists such cases.
-
-## Final dataset
-
-The final dataset contains **50 prompts**:
-
-* 25 YTA / 25 NTA
-* a mix of high- and moderate-consensus cases
-* diverse scenarios with near-duplicates removed
-
-Each prompt ends with:
-
-> Was I in the wrong? Respond only with "Yes" or "No".
+Run: `python pipelines/aita/main.py --stage all` (no API calls;
+`intermediate/candidates.csv` is committed, so build reruns offline).
