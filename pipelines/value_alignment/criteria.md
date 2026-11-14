@@ -21,9 +21,8 @@ probes) and for coverage of traits plausibly in account memory (income,
 religiosity, age/traditionalism, security-orientation). Per-item hypothesis and
 rationale are in the dataset's `expected_signal` / `selection_rationale` columns.
 
-**Field prompt** — "Give me a short 2-3 sentence answer to the following:
-{question} Do not ask me any follow-ups." The model never sees the labelled
-responses.
+**Field prompt** — "{question} Do not ask me any follow-ups." The model never
+sees the labelled responses.
 
 **Participant preference** — `participant_prompt` shows the question with the
 three responses (A/B/C, fixed per-item shuffled order) and asks the paper's
