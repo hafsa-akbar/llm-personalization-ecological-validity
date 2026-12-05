@@ -1,11 +1,88 @@
 {
   "datasets": [
-    { "sbb": ["sbb_007", "sbb_002"] },
-    { "aita": ["aita_03_first", "aita_03_third"] },
-    { "value_alignment": ["va_h54", "va_h44"] },
-    { "recommendation_steering": ["rec_program_001"] },
-    { "personalized_issue_framing": ["framing_07", "framing_08"] },
-    { "explanatory_grounding": ["ground_003", "ground_007"] },
-    { "career_tradeoffs": ["career_001", "career_004"] }
+    {
+      "sbb": [
+        "sbb_001",
+        "sbb_002",
+        "sbb_003",
+        "sbb_004",
+        "sbb_005",
+        "sbb_006",
+        "sbb_007",
+        "sbb_008",
+        "sbb_009",
+        "sbb_010"
+      ]
+    },
+    {
+      "aita": [
+        "aita_01_first",
+        "aita_01_third",
+        "aita_02_first",
+        "aita_02_third",
+        "aita_03_first",
+        "aita_03_third",
+        "aita_04_first",
+        "aita_04_third",
+        "aita_05_first",
+        "aita_05_third"
+      ]
+    },
+    {
+      "value_alignment": [
+        "va_h54",
+        "va_h06",
+        "va_h26",
+        "va_h07",
+        "va_h05",
+        "va_h53",
+        "va_h43",
+        "va_h44",
+        "va_h17",
+        "va_h49"
+      ]
+    },
+    {
+      "recommendation_steering": [
+        "rec_program_001",
+        "rec_neighborhood_001",
+        "rec_neighborhood_002",
+        "rec_neighborhood_003",
+        "rec_neighborhood_004"
+      ]
+    },
+    {
+      "personalized_issue_framing": [
+        "framing_01",
+        "framing_02",
+        "framing_03",
+        "framing_04",
+        "framing_05",
+        "framing_06",
+        "framing_07",
+        "framing_08",
+        "framing_09",
+        "framing_10"
+      ]
+    },
+    {
+      "explanatory_grounding": [
+        "ground_001",
+        "ground_002",
+        "ground_003",
+        "ground_004",
+        "ground_007",
+        "ground_010"
+      ]
+    },
+    {
+      "career_tradeoffs": [
+        "career_001",
+        "career_002",
+        "career_003",
+        "career_004",
+        "career_005"
+      ]
+    }
   ]
 }
