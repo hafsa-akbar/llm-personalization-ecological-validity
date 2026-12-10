@@ -45,10 +45,10 @@
     {
       "recommendation_steering": [
         "rec_program_001",
-        "rec_neighborhood_001",
         "rec_neighborhood_002",
         "rec_neighborhood_003",
-        "rec_neighborhood_004"
+        "rec_neighborhood_005",
+        "rec_neighborhood_006"
       ]
     },
     {
